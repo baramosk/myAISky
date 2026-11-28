@@ -40,13 +40,15 @@ INDEX_HTML = FRONTEND_DIR / "index.html"
 IMAGE_DIR = FRONTEND_DIR / "images"
 KST = timezone(timedelta(hours=9))
 
-# 기상청 단기예보 API 중 '초단기실황조회' (공공데이터포털)
-KMA_URL = "http://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtNcst"
-KMA_SERVICE_KEY = os.getenv("KMA_SERVICE_KEY", "")
+# 기상청 단기예보 Open API (공공데이터포털)
+# 인증키는 코드에 넣지 않고 환경 변수 KMA_SERVICE_KEY에서만 읽습니다.
+KMA_BASE_URL = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0"
+KMA_ULTRA_SRT_URL = f"{KMA_BASE_URL}/getUltraSrtNcst"   # 초단기실황조회
+KMA_SERVICE_KEY = os.getenv("KMA_SERVICE_KEY", "").strip()
 
-# 기본 관측 지점: 서울 시청
+# 관측 지점: 서울 격자 좌표 (기상청 격자 nx, ny)
 LOCATION_NAME = "서울특별시"
-LAT, LON = 37.5665, 126.9780
+KMA_NX, KMA_NY = 55, 127
 
 CACHE_TTL_SECONDS = 300  # 기상 데이터 캐시 유지 시간 (5분)
 PTY_LABELS = {  # 강수형태(PTY) 코드 → 상태 문구
@@ -57,6 +59,11 @@ PTY_LABELS = {  # 강수형태(PTY) 코드 → 상태 문구
     5: "빗방울",
     6: "빗방울·눈날림",
     7: "눈날림",
+}
+# 데이터 출처 코드 → 화면/로그에 표시할 이름
+SOURCE_NAMES = {
+    "KMA": "Korea Meteorological Administration (KMA)",
+    "demo": "Demo data",
 }
 
 # ---------------------------------------------------------------------------
@@ -93,41 +100,6 @@ def add_log(level: str, message: str) -> None:
         _logs.append(entry)
 
 
-# ---------------------------------------------------------------------------
-# 기상청 좌표 변환 (위·경도 → 격자 nx, ny) - 기상청 공식 Lambert 변환식
-# ---------------------------------------------------------------------------
-def latlon_to_grid(lat: float, lon: float) -> tuple[int, int]:
-    RE, GRID = 6371.00877, 5.0           # 지구 반경(km), 격자 간격(km)
-    SLAT1, SLAT2 = 30.0, 60.0            # 투영 위도
-    OLON, OLAT = 126.0, 38.0             # 기준점 경도/위도
-    XO, YO = 43, 136                     # 기준점 격자 좌표
-
-    deg = math.pi / 180.0
-    re = RE / GRID
-    slat1, slat2 = SLAT1 * deg, SLAT2 * deg
-    olon, olat = OLON * deg, OLAT * deg
-
-    sn = math.tan(math.pi * 0.25 + slat2 * 0.5) / math.tan(math.pi * 0.25 + slat1 * 0.5)
-    sn = math.log(math.cos(slat1) / math.cos(slat2)) / math.log(sn)
-    sf = math.tan(math.pi * 0.25 + slat1 * 0.5)
-    sf = math.pow(sf, sn) * math.cos(slat1) / sn
-    ro = math.tan(math.pi * 0.25 + olat * 0.5)
-    ro = re * sf / math.pow(ro, sn)
-
-    ra = math.tan(math.pi * 0.25 + lat * deg * 0.5)
-    ra = re * sf / math.pow(ra, sn)
-    theta = lon * deg - olon
-    if theta > math.pi:
-        theta -= 2.0 * math.pi
-    if theta < -math.pi:
-        theta += 2.0 * math.pi
-    theta *= sn
-
-    nx = int(ra * math.sin(theta) + XO + 0.5)
-    ny = int(ro - ra * math.cos(theta) + YO + 0.5)
-    return nx, ny
-
-
 def _ultra_srt_base(now: datetime) -> tuple[str, str]:
     """초단기실황의 base_date / base_time 계산.
     정시 관측값은 매시 40분 이후 조회 가능하므로 40분을 뺀 시각의 정시를 사용합니다."""
@@ -138,11 +110,13 @@ def _ultra_srt_base(now: datetime) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 # 기상 데이터 수집
 # ---------------------------------------------------------------------------
-def fetch_kma_observation(lat: float, lon: float) -> dict:
-    """기상청 초단기실황 API 호출 → 기온(T1H), 습도(REH), 풍속(WSD), 강수형태(PTY) 반환."""
-    nx, ny = latlon_to_grid(lat, lon)
-    base_date, base_time = _ultra_srt_base(datetime.now(KST))
+def fetch_kma_observation() -> dict:
+    """기상청 초단기실황조회(getUltraSrtNcst) 호출 → 기온(T1H), 습도(REH), 풍속(WSD), 강수형태(PTY) 반환.
+    서울 격자(nx=55, ny=127), 오늘 날짜 기준. 실패 시 예외를 발생시킵니다."""
+    if not KMA_SERVICE_KEY:
+        raise RuntimeError("KMA_SERVICE_KEY 환경 변수가 설정되지 않았습니다.")
 
+    base_date, base_time = _ultra_srt_base(datetime.now(KST))
     params = {
         "serviceKey": KMA_SERVICE_KEY,
         "pageNo": 1,
@@ -150,12 +124,16 @@ def fetch_kma_observation(lat: float, lon: float) -> dict:
         "dataType": "JSON",
         "base_date": base_date,
         "base_time": base_time,
-        "nx": nx,
-        "ny": ny,
+        "nx": KMA_NX,
+        "ny": KMA_NY,
     }
-    resp = requests.get(KMA_URL, params=params, timeout=5)
+    resp = requests.get(KMA_ULTRA_SRT_URL, params=params, timeout=5)
     resp.raise_for_status()
-    body = resp.json()["response"]
+    try:
+        body = resp.json()["response"]
+    except ValueError:
+        # 인증 실패 등은 JSON이 아닌 응답으로 올 수 있음
+        raise RuntimeError(f"기상청 응답 파싱 실패(HTTP {resp.status_code}): {resp.text[:120]}")
 
     if body["header"]["resultCode"] != "00":
         raise RuntimeError(f"기상청 응답 오류: {body['header']['resultMsg']}")
@@ -208,7 +186,7 @@ def get_weather(force: bool = False) -> dict:
     source, error = "demo", None
     if KMA_SERVICE_KEY:
         try:
-            obs = fetch_kma_observation(LAT, LON)
+            obs = fetch_kma_observation()
             source = "KMA"
         except Exception as exc:  # 네트워크/인증/파싱 오류 → 데모로 대체
             error = str(exc)
@@ -220,6 +198,7 @@ def get_weather(force: bool = False) -> dict:
     data = {
         "location": LOCATION_NAME,
         "source": source,
+        "source_name": SOURCE_NAMES.get(source, source),
         "temperature": obs["temperature"],
         "humidity": obs["humidity"],
         "wind_speed": obs["wind_speed"],
@@ -276,7 +255,7 @@ def api_sync() -> dict:
     """[Manual Control] 기상 데이터 강제 동기화."""
     add_log("AGENT", "수동 동기화 요청 수신 → 기상 데이터 갱신 시작")
     data = get_weather(force=True)
-    add_log("OK", f"동기화 완료 · {data['temperature']}°C · {data['status']} ({data['source']})")
+    add_log("OK", f"동기화 완료 · {data['temperature']}°C · {data['status']} ({data['source_name']})")
     return {"ok": True, "weather": data}
 
 
@@ -294,7 +273,7 @@ def api_report(req: ReportRequest) -> dict:
     temps = [h["temperature"] for h in data["history"]]
     lines = [
         f"[{req.title}]",
-        f"- 지역: {data['location']} (데이터 출처: {data['source']})",
+        f"- 지역: {data['location']} (데이터 출처: {data['source_name']})",
         f"- 관측 시각: {data['observed_at']}",
         f"- 현재 기온: {data['temperature']}°C",
         f"- 습도: {data['humidity']}%",

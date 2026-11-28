@@ -163,7 +163,7 @@
       <h1>myAISky</h1>
       <p class="subtitle">AI Weather &amp; Agent Monitoring Dashboard</p>
     </div>
-    <span class="badge"><span class="dot"></span>24/7 Sandbox Active</span>
+    <span class="badge" id="source-badge"><span class="dot"></span>데이터 연결 중...</span>
   </header>
 
   <section class="stats">
@@ -221,7 +221,19 @@
 
 <script>
   const $ = (id) => document.getElementById(id);
-  const PTY_NOTE = { "KMA": "기상청", "demo": "데모" };
+  const STATUS_ICON = {
+    "강수 없음": "☀️", "비": "🌧️", "비/눈": "🌨️", "눈": "❄️",
+    "빗방울": "🌦️", "빗방울·눈날림": "🌨️", "눈날림": "🌨️",
+  };
+
+  function setSourceBadge(source) {
+    const badge = $('source-badge');
+    const isLive = source === 'KMA';
+    badge.style.background = isLive ? '#E4EEE0' : '#F3E6D8';
+    badge.style.color = isLive ? 'var(--ok)' : '#8A5630';
+    badge.lastElementChild.textContent = isLive ? 'Korea Meteorological Administration (KMA) · Live' : 'Demo data (API 키 미설정 또는 호출 실패)';
+    badge.querySelector('.dot').style.background = isLive ? '#4CAF50' : '#E0A24C';
+  }
 
   async function loadWeather() {
     try {
@@ -230,10 +242,11 @@
       $('stat-temp').textContent = d.temperature.toFixed(1) + '°C';
       $('stat-humidity').textContent = d.humidity + '%';
       $('stat-wind').textContent = d.wind_speed + ' m/s';
-      $('stat-status').textContent = d.status;
+      $('stat-status').textContent = (STATUS_ICON[d.status] || '🌡️') + ' ' + d.status;
       $('detail-location').textContent = d.location;
-      $('detail-observed').textContent = d.observed_at + ' 관측 · 출처 ' + (PTY_NOTE[d.source] || d.source);
+      $('detail-observed').textContent = d.observed_at + ' 관측 · 출처 ' + d.source_name;
       $('detail-error').textContent = d.error ? '⚠ ' + d.error : '';
+      setSourceBadge(d.source);
       drawChart(d.history);
     } catch (e) {
       $('detail-error').textContent = '서버 연결 실패: ' + e;
